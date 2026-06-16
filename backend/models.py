@@ -18,6 +18,7 @@ class Order(Base):
     rework_count = Column(Integer, default=0)
 
     processes = relationship("Process", back_populates="order", cascade="all, delete-orphan")
+    materials = relationship("OrderMaterial", back_populates="order", cascade="all, delete-orphan")
 
 
 class Process(Base):
@@ -61,6 +62,20 @@ class Inventory(Base):
     quantity = Column(Float, default=0)
     unit = Column(String(20), nullable=False)
     min_quantity = Column(Float, default=0)
+
+
+class OrderMaterial(Base):
+    __tablename__ = "order_materials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False)
+    inventory_id = Column(Integer, ForeignKey("inventory.id"), nullable=False)
+    process_type = Column(String(20), nullable=False)
+    unit_quantity = Column(Float, nullable=False)
+    total_quantity = Column(Float, nullable=False)
+
+    order = relationship("Order", back_populates="materials")
+    inventory = relationship("Inventory")
 
 
 class MaterialLog(Base):

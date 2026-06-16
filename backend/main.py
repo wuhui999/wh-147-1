@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from database import engine, Base, SessionLocal
-from models import Order, Process, Worker, Inventory, MaterialLog, RiskAlert
+from models import Order, Process, Worker, Inventory, MaterialLog, RiskAlert, OrderMaterial
 from routers import orders, processes, workers, inventory, risks, stats
 
 Base.metadata.create_all(bind=engine)

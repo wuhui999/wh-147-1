@@ -12,8 +12,12 @@ import {
   Popconfirm,
   Checkbox,
   Descriptions,
+  Divider,
+  Row,
+  Col,
+  Alert,
 } from 'antd'
-import { processApi, orderApi, workerApi } from '../api'
+import { processApi, orderApi, workerApi, inventoryApi } from '../api'
 
 const processTypeConfig = {
   破篾: { color: 'brown', label: '破篾' },
@@ -28,6 +32,12 @@ const statusConfig = {
   completed: { color: 'success', label: '已完成' },
 }
 
+const categoryColorMap = {
+  竹材: 'brown',
+  染料: 'purple',
+  半成品: 'green',
+}
+
 export default function Processes() {
   const [processes, setProcesses] = useState([])
   const [orders, setOrders] = useState([])
@@ -40,6 +50,9 @@ export default function Processes() {
   const [workersLoading, setWorkersLoading] = useState(false)
   const [startForm] = Form.useForm()
   const [completeForm] = Form.useForm()
+  const [processMaterials, setProcessMaterials] = useState([])
+  const [materialsLoading, setMaterialsLoading] = useState(false)
+  const [inventoryList, setInventoryList] = useState([])
 
   const fetchProcesses = async (orderId) => {
     setLoading(true)
@@ -62,18 +75,49 @@ export default function Processes() {
     }
   }
 
+  const fetchInventory = async () => {
+    try {
+      const data = await inventoryApi.list()
+      setInventoryList(Array.isArray(data) ? data : [])
+    } catch (e) {
+      message.error(e.message || '获取库存列表失败')
+    }
+  }
+
   useEffect(() => {
     fetchOrders()
+    fetchInventory()
   }, [])
 
   useEffect(() => {
     fetchProcesses(filterOrderId)
   }, [filterOrderId])
 
+  const loadProcessMaterials = async (processId) => {
+    setMaterialsLoading(true)
+    try {
+      const data = await processApi.getMaterials(processId)
+      const materials = Array.isArray(data) ? data : []
+      setProcessMaterials(
+        materials.map((m) => ({
+          ...m,
+          key: m.id || `${m.inventory_id}`,
+          deduct_quantity: m.total_quantity,
+        }))
+      )
+    } catch (e) {
+      message.error(e.message || '获取工序原材料失败')
+    } finally {
+      setMaterialsLoading(false)
+    }
+  }
+
   const handleStart = (record) => {
     setCurrentRecord(record)
     startForm.resetFields()
     setStartModalOpen(true)
+    setProcessMaterials([])
+    loadProcessMaterials(record.process.id)
     setWorkersLoading(true)
     workerApi
       .available(record.process.process_type)
@@ -91,7 +135,17 @@ export default function Processes() {
   const handleStartSubmit = async () => {
     try {
       const values = await startForm.validateFields()
-      await processApi.start(currentRecord.process.id, { worker_id: values.worker_id })
+      const materials = processMaterials
+        .filter((m) => m.deduct_quantity > 0)
+        .map((m) => ({
+          inventory_id: m.inventory_id,
+          quantity: m.deduct_quantity,
+        }))
+
+      await processApi.start(currentRecord.process.id, {
+        worker_id: values.worker_id,
+        materials,
+      })
       message.success('开工成功')
       setStartModalOpen(false)
       fetchProcesses(filterOrderId)
@@ -133,6 +187,45 @@ export default function Processes() {
     } catch (e) {
       message.error(e.message || '返工操作失败')
     }
+  }
+
+  const handleMaterialQtyChange = (inventoryId, value) => {
+    setProcessMaterials((prev) =>
+      prev.map((m) =>
+        m.inventory_id === inventoryId
+          ? {
+              ...m,
+              deduct_quantity: value,
+              is_enough: m.stock_quantity >= value,
+            }
+          : m
+      )
+    )
+  }
+
+  const handleMaterialChange = (index, inventoryId) => {
+    const inv = inventoryList.find((i) => i.id === inventoryId)
+    if (!inv) return
+
+    setProcessMaterials((prev) => {
+      const newMaterials = [...prev]
+      const original = newMaterials[index]
+      newMaterials[index] = {
+        ...original,
+        inventory_id: inv.id,
+        inventory_name: inv.name,
+        category: inv.category,
+        unit: inv.unit,
+        stock_quantity: inv.quantity,
+        deduct_quantity: original.deduct_quantity || 0,
+        is_enough: inv.quantity >= (original.deduct_quantity || 0),
+      }
+      return newMaterials
+    })
+  }
+
+  const getInventoryByCategory = (category) => {
+    return inventoryList.filter((i) => i.category === category)
   }
 
   const columns = [
@@ -248,6 +341,8 @@ export default function Processes() {
     },
   ]
 
+  const hasInsufficientStock = processMaterials.some((m) => !m.is_enough && m.deduct_quantity > 0)
+
   return (
     <div>
       <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center' }}>
@@ -280,13 +375,15 @@ export default function Processes() {
       />
 
       <Modal
-        title="开工 - 选择师傅"
+        title="开工 - 选择师傅与原材料"
         open={startModalOpen}
         onOk={handleStartSubmit}
         onCancel={() => setStartModalOpen(false)}
         okText="确认开工"
         cancelText="取消"
         destroyOnClose
+        width={600}
+        okButtonProps={{ disabled: hasInsufficientStock }}
       >
         {currentRecord && (
           <Descriptions bordered column={1} size="small" style={{ marginBottom: 16 }}>
@@ -298,8 +395,10 @@ export default function Processes() {
             <Descriptions.Item label="订单">
               {currentRecord.order_customer} / {currentRecord.order_style}
             </Descriptions.Item>
+            <Descriptions.Item label="订单数量">{currentRecord.order_quantity || '-'}</Descriptions.Item>
           </Descriptions>
         )}
+
         <Form form={startForm} layout="vertical">
           <Form.Item
             name="worker_id"
@@ -315,6 +414,82 @@ export default function Processes() {
             </Select>
           </Form.Item>
         </Form>
+
+        <Divider orientation="left">原材料扣减</Divider>
+
+        {materialsLoading ? (
+          <div style={{ textAlign: 'center', padding: '20px 0', color: '#999' }}>加载中...</div>
+        ) : processMaterials.length > 0 ? (
+          <div>
+            {processMaterials.map((m, index) => (
+              <div
+                key={m.key || m.inventory_id}
+                style={{
+                  padding: 12,
+                  marginBottom: 8,
+                  background: m.is_enough ? '#f6ffed' : '#fff2f0',
+                  borderRadius: 4,
+                  border: `1px solid ${m.is_enough ? '#b7eb8f' : '#ffccc7'}`,
+                }}
+              >
+                <Row gutter={12} align="middle">
+                  <Col span={10}>
+                    <div style={{ marginBottom: 4 }}>
+                      <Tag color={categoryColorMap[m.category]}>{m.category}</Tag>
+                    </div>
+                    <Select
+                      style={{ width: '100%' }}
+                      value={m.inventory_id}
+                      onChange={(val) => handleMaterialChange(index, val)}
+                    >
+                      {getInventoryByCategory(m.category).map((inv) => (
+                        <Select.Option key={inv.id} value={inv.id}>
+                          {inv.name}（库存: {inv.quantity} {inv.unit}）
+                        </Select.Option>
+                      ))}
+                    </Select>
+                  </Col>
+                  <Col span={6}>
+                    <div style={{ color: '#8c8c8c', fontSize: 12, marginBottom: 4 }}>扣减数量</div>
+                    <InputNumber
+                      min={0}
+                      step={0.1}
+                      value={m.deduct_quantity}
+                      onChange={(val) => handleMaterialQtyChange(m.inventory_id, val)}
+                      style={{ width: '100%' }}
+                      addonAfter={m.unit}
+                    />
+                  </Col>
+                  <Col span={4}>
+                    <div style={{ color: '#8c8c8c', fontSize: 12, marginBottom: 4 }}>当前库存</div>
+                    <div style={{ fontSize: 14, fontWeight: 500, color: m.is_enough ? '#52c41a' : '#cf1322' }}>
+                      {m.stock_quantity} {m.unit}
+                    </div>
+                  </Col>
+                  <Col span={4}>
+                    <div style={{ color: '#8c8c8c', fontSize: 12, marginBottom: 4 }}>状态</div>
+                    <Tag color={m.is_enough ? 'green' : 'red'}>
+                      {m.is_enough ? '充足' : '不足'}
+                    </Tag>
+                  </Col>
+                </Row>
+              </div>
+            ))}
+
+            {hasInsufficientStock && (
+              <Alert
+                type="warning"
+                showIcon
+                message="部分物料库存不足，无法开工"
+                style={{ marginTop: 12 }}
+              />
+            )}
+          </div>
+        ) : (
+          <div style={{ textAlign: 'center', padding: '20px 0', color: '#999' }}>
+            该工序无需扣减原材料
+          </div>
+        )}
       </Modal>
 
       <Modal

@@ -109,6 +109,39 @@ class InventoryOut(BaseModel):
         from_attributes = True
 
 
+class OrderMaterialCreate(BaseModel):
+    inventory_id: int
+    process_type: str
+    unit_quantity: float
+
+
+class OrderMaterialOut(BaseModel):
+    id: int
+    order_id: int
+    inventory_id: int
+    process_type: str
+    unit_quantity: float
+    total_quantity: float
+    inventory_name: Optional[str] = None
+    inventory_category: Optional[str] = None
+    inventory_unit: Optional[str] = None
+    stock_quantity: Optional[float] = None
+
+    class Config:
+        from_attributes = True
+
+
+class OrderWithMaterials(OrderOut):
+    materials: List[OrderMaterialOut] = []
+
+    class Config:
+        from_attributes = True
+
+
+class ProcessStartWithMaterials(ProcessReport):
+    materials: Optional[List[dict]] = None
+
+
 class MaterialLogCreate(BaseModel):
     order_id: int
     inventory_id: int
@@ -142,6 +175,7 @@ class ProcessWithOrder(BaseModel):
     process: ProcessOut
     order_customer: str
     order_style: str
+    order_quantity: int
     order_delivery_date: str
     order_priority: str
     worker_name: Optional[str] = None

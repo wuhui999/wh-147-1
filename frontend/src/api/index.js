@@ -19,6 +19,9 @@ export const orderApi = {
   update: (id, data) => api.put(`/orders/${id}`, data),
   delete: (id) => api.delete(`/orders/${id}`),
   getRisk: (id) => api.get(`/orders/${id}/risk`),
+  getMaterials: (id) => api.get(`/orders/${id}/materials`),
+  updateMaterials: (id, materials) => api.put(`/orders/${id}/materials`, materials),
+  recommendMaterials: (quantity, style) => api.get('/orders/materials/recommend', { params: { quantity, style } }),
 }
 
 export const processApi = {
@@ -26,6 +29,7 @@ export const processApi = {
   start: (id, data) => api.post(`/processes/${id}/start`, data),
   complete: (id, data) => api.post(`/processes/${id}/complete`, data),
   rework: (id, data) => api.post(`/processes/${id}/rework`, data),
+  getMaterials: (id) => api.get(`/processes/${id}/materials`),
 }
 
 export const workerApi = {

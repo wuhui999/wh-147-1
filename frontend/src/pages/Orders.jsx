@@ -19,10 +19,15 @@ import {
   Row,
   Col,
   Card,
+  Divider,
+  Collapse,
+  Tooltip,
 } from 'antd'
-import { PlusOutlined, EditOutlined, DeleteOutlined, WarningOutlined } from '@ant-design/icons'
-import { orderApi } from '../api'
+import { PlusOutlined, EditOutlined, DeleteOutlined, WarningOutlined, ShopOutlined } from '@ant-design/icons'
+import { orderApi, inventoryApi } from '../api'
 import dayjs from 'dayjs'
+
+const { Panel } = Collapse
 
 const priorityConfig = {
   urgent: { color: 'red', label: '紧急' },
@@ -43,6 +48,19 @@ const riskLevelConfig = {
   danger: { color: 'red', label: '危险', badge: 'error' },
 }
 
+const processTypeConfig = {
+  破篾: { color: 'brown', label: '破篾' },
+  染色: { color: 'purple', label: '染色' },
+  编织: { color: 'green', label: '编织' },
+  质检: { color: 'blue', label: '质检' },
+}
+
+const categoryColorMap = {
+  竹材: 'brown',
+  染料: 'purple',
+  半成品: 'green',
+}
+
 export default function Orders() {
   const [orders, setOrders] = useState([])
   const [loading, setLoading] = useState(false)
@@ -52,6 +70,10 @@ export default function Orders() {
   const [riskData, setRiskData] = useState(null)
   const [riskLoading, setRiskLoading] = useState(false)
   const [form] = Form.useForm()
+  const [recommendMaterials, setRecommendMaterials] = useState([])
+  const [selectedMaterials, setSelectedMaterials] = useState([])
+  const [recommendLoading, setRecommendLoading] = useState(false)
+  const [inventoryList, setInventoryList] = useState([])
 
   const fetchOrders = async () => {
     setLoading(true)
@@ -65,13 +87,72 @@ export default function Orders() {
     }
   }
 
+  const fetchInventory = async () => {
+    try {
+      const data = await inventoryApi.list()
+      setInventoryList(Array.isArray(data) ? data : [])
+    } catch (e) {
+      message.error(e.message || '获取库存列表失败')
+    }
+  }
+
   useEffect(() => {
     fetchOrders()
+    fetchInventory()
   }, [])
+
+  const loadRecommendMaterials = async (quantity, style) => {
+    if (!quantity || quantity <= 0) return
+    setRecommendLoading(true)
+    try {
+      const data = await orderApi.recommendMaterials(quantity, style)
+      setRecommendMaterials(Array.isArray(data) ? data : [])
+      const defaultSelected = []
+      const added = new Set()
+      for (const m of data) {
+        if (!added.has(m.process_type) && m.is_enough) {
+          defaultSelected.push({
+            ...m,
+            key: `${m.process_type}-${m.inventory_id}`,
+          })
+          added.add(m.process_type)
+        }
+      }
+      if (!editRecord) {
+        setSelectedMaterials(defaultSelected)
+      }
+    } catch (e) {
+      message.error(e.message || '获取推荐原材料失败')
+    } finally {
+      setRecommendLoading(false)
+    }
+  }
+
+  const handleQuantityChange = (value) => {
+    const styleVal = form.getFieldValue('style')
+    loadRecommendMaterials(value, styleVal)
+    setSelectedMaterials((prev) =>
+      prev.map((m) => ({
+        ...m,
+        total_quantity: Number((m.unit_quantity * value).toFixed(2)),
+      }))
+    )
+  }
+
+  const handleStyleChange = (value) => {
+    const qty = form.getFieldValue('quantity')
+    if (qty) {
+      loadRecommendMaterials(qty, value)
+    }
+  }
 
   const handleAdd = () => {
     setEditRecord(null)
     form.resetFields()
+    form.setFieldsValue({ quantity: 10, priority: 'normal' })
+    setSelectedMaterials([])
+    setRecommendMaterials([])
+    loadRecommendMaterials(10, '')
     setModalOpen(true)
   }
 
@@ -81,6 +162,26 @@ export default function Orders() {
       ...record,
       delivery_date: record.delivery_date ? dayjs(record.delivery_date) : null,
     })
+    setSelectedMaterials([])
+    setRecommendMaterials([])
+    loadRecommendMaterials(record.quantity, record.style)
+    orderApi
+      .getMaterials(record.id)
+      .then((data) => {
+        const materials = Array.isArray(data) ? data : []
+        setSelectedMaterials(
+          materials.map((m) => ({
+            ...m,
+            key: `${m.process_type}-${m.inventory_id}`,
+            inventory_name: m.inventory_name,
+            category: m.inventory_category,
+            unit: m.inventory_unit,
+          }))
+        )
+      })
+      .catch((e) => {
+        message.error(e.message || '获取订单原材料失败')
+      })
     setModalOpen(true)
   }
 
@@ -94,15 +195,71 @@ export default function Orders() {
     }
   }
 
+  const handleMaterialSelect = (processType, inventoryId) => {
+    const inv = inventoryList.find((i) => i.id === inventoryId)
+    if (!inv) return
+
+    setSelectedMaterials((prev) => {
+      const filtered = prev.filter((m) => m.process_type !== processType)
+      const rec = recommendMaterials.find(
+        (m) => m.process_type === processType && m.inventory_id === inventoryId
+      )
+      const unitQty = rec ? rec.unit_quantity : 0.1
+      const qty = form.getFieldValue('quantity') || 10
+      return [
+        ...filtered,
+        {
+          key: `${processType}-${inventoryId}`,
+          process_type: processType,
+          inventory_id: inventoryId,
+          inventory_name: inv.name,
+          category: inv.category,
+          unit: inv.unit,
+          unit_quantity: unitQty,
+          total_quantity: Number((unitQty * qty).toFixed(2)),
+          stock_quantity: inv.quantity,
+          is_enough: inv.quantity >= unitQty * qty,
+        },
+      ]
+    })
+  }
+
+  const handleUnitQtyChange = (processType, value) => {
+    const qty = form.getFieldValue('quantity') || 10
+    setSelectedMaterials((prev) =>
+      prev.map((m) =>
+        m.process_type === processType
+          ? {
+              ...m,
+              unit_quantity: value,
+              total_quantity: Number((value * qty).toFixed(2)),
+              is_enough: m.stock_quantity >= value * qty,
+            }
+          : m
+      )
+    )
+  }
+
+  const handleRemoveMaterial = (processType) => {
+    setSelectedMaterials((prev) => prev.filter((m) => m.process_type !== processType))
+  }
+
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields()
+      const materials = selectedMaterials.map((m) => ({
+        inventory_id: m.inventory_id,
+        process_type: m.process_type,
+        unit_quantity: m.unit_quantity,
+      }))
       const payload = {
         ...values,
         delivery_date: values.delivery_date ? values.delivery_date.format('YYYY-MM-DD') : null,
+        materials,
       }
       if (editRecord) {
         await orderApi.update(editRecord.id, payload)
+        await orderApi.updateMaterials(editRecord.id, materials)
         message.success('更新成功')
       } else {
         await orderApi.create(payload)
@@ -110,6 +267,7 @@ export default function Orders() {
       }
       setModalOpen(false)
       form.resetFields()
+      setSelectedMaterials([])
       fetchOrders()
     } catch (e) {
       if (e.message) {
@@ -130,6 +288,20 @@ export default function Orders() {
     } finally {
       setRiskLoading(false)
     }
+  }
+
+  const getInventoryByCategory = (category) => {
+    return inventoryList.filter((i) => i.category === category)
+  }
+
+  const getCategoryByProcessType = (processType) => {
+    const map = {
+      破篾: '竹材',
+      染色: '染料',
+      编织: '半成品',
+      质检: '',
+    }
+    return map[processType] || ''
   }
 
   const columns = [
@@ -182,7 +354,7 @@ export default function Orders() {
     },
     {
       title: '操作',
-      width: 220,
+      width: 260,
       render: (_, record) => (
         <Space size="small">
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)}>
@@ -205,6 +377,8 @@ export default function Orders() {
   const inProgressCount = orders.filter((o) => o.status === 'in_progress').length
   const completedCount = orders.filter((o) => o.status === 'completed').length
   const urgentCount = orders.filter((o) => o.priority === 'urgent').length
+
+  const processTypes = ['破篾', '染色', '编织', '质检']
 
   return (
     <div>
@@ -254,24 +428,43 @@ export default function Orders() {
         onCancel={() => {
           setModalOpen(false)
           form.resetFields()
+          setSelectedMaterials([])
         }}
         okText="确认"
         cancelText="取消"
         destroyOnClose
+        width={680}
       >
         <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
-          <Form.Item name="customer" label="客户" rules={[{ required: true, message: '请输入客户名称' }]}>
-            <Input placeholder="请输入客户名称" />
-          </Form.Item>
-          <Form.Item name="style" label="款式" rules={[{ required: true, message: '请输入款式' }]}>
-            <Input placeholder="请输入款式" />
-          </Form.Item>
-          <Form.Item name="quantity" label="数量" rules={[{ required: true, message: '请输入数量' }]}>
-            <InputNumber min={1} style={{ width: '100%' }} placeholder="请输入数量" />
-          </Form.Item>
-          <Form.Item name="delivery_date" label="交货日期" rules={[{ required: true, message: '请选择交货日期' }]}>
-            <DatePicker style={{ width: '100%' }} placeholder="请选择交货日期" />
-          </Form.Item>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="customer" label="客户" rules={[{ required: true, message: '请输入客户名称' }]}>
+                <Input placeholder="请输入客户名称" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="style" label="款式" rules={[{ required: true, message: '请输入款式' }]}>
+                <Input placeholder="请输入款式" onChange={(e) => handleStyleChange(e.target.value)} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="quantity" label="数量" rules={[{ required: true, message: '请输入数量' }]}>
+                <InputNumber
+                  min={1}
+                  style={{ width: '100%' }}
+                  placeholder="请输入数量"
+                  onChange={handleQuantityChange}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="delivery_date" label="交货日期" rules={[{ required: true, message: '请选择交货日期' }]}>
+                <DatePicker style={{ width: '100%' }} placeholder="请选择交货日期" />
+              </Form.Item>
+            </Col>
+          </Row>
           <Form.Item name="priority" label="优先级" rules={[{ required: true, message: '请选择优先级' }]}>
             <Select placeholder="请选择优先级">
               <Select.Option value="urgent">紧急</Select.Option>
@@ -280,6 +473,120 @@ export default function Orders() {
               <Select.Option value="low">低</Select.Option>
             </Select>
           </Form.Item>
+
+          <Divider orientation="left">
+            <ShopOutlined /> 原材料配置
+          </Divider>
+
+          <Collapse defaultActiveKey={processTypes}>
+            {processTypes.map((pt) => {
+              const category = getCategoryByProcessType(pt)
+              const selected = selectedMaterials.find((m) => m.process_type === pt)
+              const invOptions = getInventoryByCategory(category)
+              return (
+                <Panel
+                  header={
+                    <Space>
+                      <Tag color={processTypeConfig[pt]?.color}>{pt}</Tag>
+                      {selected ? (
+                        <>
+                          <span style={{ color: '#595959' }}>{selected.inventory_name}</span>
+                          <Tag color={selected.is_enough ? 'green' : 'red'}>
+                            {selected.total_quantity} {selected.unit}
+                            {selected.is_enough ? ' · 库存充足' : ' · 库存不足'}
+                          </Tag>
+                        </>
+                      ) : (
+                        <span style={{ color: '#bfbfbf' }}>未选择</span>
+                      )}
+                    </Space>
+                  }
+                  key={pt}
+                >
+                  {category ? (
+                    <div>
+                      <div style={{ marginBottom: 12 }}>
+                        <span style={{ marginRight: 8 }}>选择物料：</span>
+                        <Select
+                          style={{ width: 240 }}
+                          placeholder="请选择原材料"
+                          value={selected?.inventory_id}
+                          onChange={(val) => handleMaterialSelect(pt, val)}
+                          allowClear
+                        >
+                          {invOptions.map((inv) => (
+                            <Select.Option key={inv.id} value={inv.id}>
+                              {inv.name}（库存: {inv.quantity} {inv.unit}）
+                            </Select.Option>
+                          ))}
+                        </Select>
+                      </div>
+                      {selected && (
+                        <div>
+                          <Row gutter={16} align="middle">
+                            <Col span={8}>
+                              <div style={{ color: '#8c8c8c', fontSize: 12 }}>单位用量（每件）</div>
+                              <InputNumber
+                                min={0}
+                                step={0.1}
+                                value={selected.unit_quantity}
+                                onChange={(val) => handleUnitQtyChange(pt, val)}
+                                style={{ width: '100%', marginTop: 4 }}
+                                addonAfter={selected.unit}
+                              />
+                            </Col>
+                            <Col span={8}>
+                              <div style={{ color: '#8c8c8c', fontSize: 12 }}>总用量</div>
+                              <div style={{ marginTop: 4, fontSize: 16, fontWeight: 500 }}>
+                                {selected.total_quantity} {selected.unit}
+                              </div>
+                            </Col>
+                            <Col span={8}>
+                              <div style={{ color: '#8c8c8c', fontSize: 12 }}>当前库存</div>
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  fontSize: 16,
+                                  fontWeight: 500,
+                                  color: selected.is_enough ? '#52c41a' : '#cf1322',
+                                }}
+                              >
+                                {selected.stock_quantity} {selected.unit}
+                              </div>
+                            </Col>
+                          </Row>
+                          <div style={{ marginTop: 12, textAlign: 'right' }}>
+                            <Button size="small" danger type="link" onClick={() => handleRemoveMaterial(pt)}>
+                              移除
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ color: '#8c8c8c' }}>该工序无需原材料</div>
+                  )}
+                </Panel>
+              )
+            })}
+          </Collapse>
+
+          {selectedMaterials.length > 0 && (
+            <div style={{ marginTop: 16, padding: 12, background: '#f6ffed', borderRadius: 4 }}>
+              <div style={{ marginBottom: 8, fontWeight: 500 }}>已选原材料清单：</div>
+              {selectedMaterials.map((m) => (
+                <div key={m.key} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
+                  <span>
+                    <Tag color={processTypeConfig[m.process_type]?.color}>{m.process_type}</Tag>
+                    <Tag color={categoryColorMap[m.category]}>{m.inventory_name}</Tag>
+                  </span>
+                  <span style={{ color: m.is_enough ? '#52c41a' : '#cf1322' }}>
+                    {m.total_quantity} {m.unit}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </Form>
       </Modal>
 

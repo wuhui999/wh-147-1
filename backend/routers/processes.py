@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from database import get_db
-from models import Process, Order, Worker, Inventory, MaterialLog, RiskAlert
+from models import Process, Order, Worker, Inventory, MaterialLog, RiskAlert, OrderMaterial
 from schemas import ProcessCreate, ProcessReport, ProcessOut, ProcessWithOrder
 from typing import List
 from datetime import datetime
@@ -74,6 +74,7 @@ def list_processes(order_id: int = None, db: Session = Depends(get_db)):
                 process=ProcessOut.model_validate(p),
                 order_customer=order.customer if order else "",
                 order_style=order.style if order else "",
+                order_quantity=order.quantity if order else 0,
                 order_delivery_date=order.delivery_date if order else "",
                 order_priority=order.priority if order else "",
                 worker_name=worker.name if worker else None,
@@ -100,7 +101,7 @@ def create_process(data: ProcessCreate, db: Session = Depends(get_db)):
 
 
 @router.post("/{process_id}/start")
-def start_process(process_id: int, data: ProcessReport, db: Session = Depends(get_db)):
+def start_process(process_id: int, data: dict, db: Session = Depends(get_db)):
     proc = db.query(Process).filter(Process.id == process_id).first()
     if not proc:
         raise HTTPException(status_code=404, detail="工序不存在")
@@ -111,17 +112,68 @@ def start_process(process_id: int, data: ProcessReport, db: Session = Depends(ge
         prev_type = PROCESS_TYPES[proc.sequence - 2] if proc.sequence > 1 else ""
         raise HTTPException(status_code=400, detail=f"前置工序【{prev_type}】未完成，不可开工")
 
-    inv_ok, inv_msg = check_inventory(proc.order_id, proc.process_type, db)
-    if not inv_ok:
-        raise HTTPException(status_code=400, detail=inv_msg)
+    materials = data.get('materials', [])
+    worker_id = data.get('worker_id')
 
-    deduct_inventory(proc.order_id, proc.process_type, db)
+    if materials and len(materials) > 0:
+        for mat in materials:
+            inv = db.query(Inventory).filter(Inventory.id == mat['inventory_id']).first()
+            if not inv:
+                raise HTTPException(status_code=400, detail=f"物料ID {mat['inventory_id']} 不存在")
+            qty = float(mat.get('quantity', 0))
+            if qty <= 0:
+                continue
+            if inv.quantity < qty:
+                raise HTTPException(status_code=400, detail=f"物料【{inv.name}】库存不足，当前库存: {inv.quantity}{inv.unit}，需要: {qty}{inv.unit}")
+
+        for mat in materials:
+            inv = db.query(Inventory).filter(Inventory.id == mat['inventory_id']).first()
+            qty = float(mat.get('quantity', 0))
+            if qty > 0 and inv:
+                inv.quantity = round(inv.quantity - qty, 2)
+                log = MaterialLog(
+                    order_id=proc.order_id,
+                    inventory_id=inv.id,
+                    quantity=qty,
+                    action="deduct",
+                )
+                db.add(log)
+    else:
+        order_materials = (
+            db.query(OrderMaterial)
+            .filter(OrderMaterial.order_id == proc.order_id, OrderMaterial.process_type == proc.process_type)
+            .all()
+        )
+        if order_materials:
+            for om in order_materials:
+                inv = db.query(Inventory).filter(Inventory.id == om.inventory_id).first()
+                if inv and inv.quantity < om.total_quantity:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"物料【{inv.name}】库存不足，当前库存: {inv.quantity}{inv.unit}，需要: {om.total_quantity}{inv.unit}"
+                    )
+            for om in order_materials:
+                inv = db.query(Inventory).filter(Inventory.id == om.inventory_id).first()
+                if inv:
+                    inv.quantity = round(inv.quantity - om.total_quantity, 2)
+                    log = MaterialLog(
+                        order_id=proc.order_id,
+                        inventory_id=inv.id,
+                        quantity=om.total_quantity,
+                        action="deduct",
+                    )
+                    db.add(log)
+        else:
+            inv_ok, inv_msg = check_inventory(proc.order_id, proc.process_type, db)
+            if not inv_ok:
+                raise HTTPException(status_code=400, detail=inv_msg)
+            deduct_inventory(proc.order_id, proc.process_type, db)
 
     proc.status = "in_progress"
     proc.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if data.worker_id:
-        proc.worker_id = data.worker_id
-        worker = db.query(Worker).filter(Worker.id == data.worker_id).first()
+    if worker_id:
+        proc.worker_id = worker_id
+        worker = db.query(Worker).filter(Worker.id == worker_id).first()
         if worker:
             worker.status = "busy"
             worker.current_task = f"订单{proc.order_id}-{proc.process_type}"
@@ -327,3 +379,53 @@ def _check_and_create_risks(order_id: int, db: Session):
             db.add(alert)
 
     db.commit()
+
+
+@router.get("/{process_id}/materials")
+def get_process_materials(process_id: int, db: Session = Depends(get_db)):
+    proc = db.query(Process).filter(Process.id == process_id).first()
+    if not proc:
+        raise HTTPException(status_code=404, detail="工序不存在")
+
+    order_materials = (
+        db.query(OrderMaterial)
+        .filter(OrderMaterial.order_id == proc.order_id, OrderMaterial.process_type == proc.process_type)
+        .all()
+    )
+
+    result = []
+    if order_materials:
+        for om in order_materials:
+            inv = db.query(Inventory).filter(Inventory.id == om.inventory_id).first()
+            if inv:
+                result.append({
+                    'id': om.id,
+                    'inventory_id': inv.id,
+                    'inventory_name': inv.name,
+                    'category': inv.category,
+                    'unit': inv.unit,
+                    'unit_quantity': om.unit_quantity,
+                    'total_quantity': om.total_quantity,
+                    'stock_quantity': inv.quantity,
+                    'is_enough': inv.quantity >= om.total_quantity,
+                    'source': 'order_config',
+                })
+    else:
+        materials = PROCESS_MATERIALS.get(proc.process_type, [])
+        for mat in materials:
+            inv = _find_inventory_by_category(mat["category"], db)
+            if inv:
+                result.append({
+                    'id': 0,
+                    'inventory_id': inv.id,
+                    'inventory_name': inv.name,
+                    'category': inv.category,
+                    'unit': inv.unit,
+                    'unit_quantity': mat['quantity'],
+                    'total_quantity': mat['quantity'],
+                    'stock_quantity': inv.quantity,
+                    'is_enough': inv.quantity >= mat['quantity'],
+                    'source': 'default',
+                })
+
+    return result
