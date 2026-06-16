@@ -116,7 +116,23 @@ const Risks = () => {
   const alertColumns = [
     { title: 'ID', dataIndex: 'id', key: 'id' },
     { title: '订单号', dataIndex: 'order_id', key: 'order_id' },
-    { title: '预警类型', dataIndex: 'alert_type', key: 'alert_type' },
+    {
+      title: '预警类型',
+      dataIndex: 'alert_type',
+      key: 'alert_type',
+      render: (val) => {
+        const typeMap = {
+          delay: { color: 'red', label: '进度落后' },
+          deadline: { color: 'orange', label: '交期临近' },
+          urgent: { color: 'volcano', label: '加急提醒' },
+          rework: { color: 'purple', label: '返工' },
+          rework_risk: { color: 'magenta', label: '返工风险' },
+          stock: { color: 'gold', label: '缺料' },
+        };
+        const cfg = typeMap[val] || { color: 'default', label: val };
+        return <Tag color={cfg.color}>{cfg.label}</Tag>;
+      },
+    },
     {
       title: '级别',
       dataIndex: 'level',

@@ -9,11 +9,20 @@ from datetime import datetime
 router = APIRouter(prefix="/api/processes", tags=["processes"])
 
 PROCESS_MATERIALS = {
-    "破篾": [("竹材", 5)],
-    "染色": [("染料", 2)],
-    "编织": [("竹材", 3)],
+    "破篾": [{"category": "竹材", "quantity": 5}],
+    "染色": [{"category": "染料", "quantity": 2}],
+    "编织": [{"category": "半成品", "quantity": 3}],
     "质检": [],
 }
+
+
+def _find_inventory_by_category(category: str, db: Session):
+    return (
+        db.query(Inventory)
+        .filter(Inventory.category == category, Inventory.quantity > 0)
+        .order_by(Inventory.quantity.desc())
+        .first()
+    )
 
 
 def check_predecessor(process: Process, db: Session) -> bool:
@@ -31,20 +40,21 @@ def check_predecessor(process: Process, db: Session) -> bool:
 
 def check_inventory(order_id: int, process_type: str, db: Session) -> tuple:
     materials = PROCESS_MATERIALS.get(process_type, [])
-    for mat_name, qty_per_unit in materials:
-        inv = db.query(Inventory).filter(Inventory.name == mat_name).first()
-        if not inv or inv.quantity < qty_per_unit:
-            return False, f"物料【{mat_name}】库存不足，当前库存: {inv.quantity if inv else 0}，需要: {qty_per_unit}"
+    for mat in materials:
+        inv = _find_inventory_by_category(mat["category"], db)
+        if not inv or inv.quantity < mat["quantity"]:
+            current = inv.quantity if inv else 0
+            return False, f"物料分类【{mat['category']}】库存不足，当前库存: {current}，需要: {mat['quantity']}"
     return True, ""
 
 
 def deduct_inventory(order_id: int, process_type: str, db: Session):
     materials = PROCESS_MATERIALS.get(process_type, [])
-    for mat_name, qty in materials:
-        inv = db.query(Inventory).filter(Inventory.name == mat_name).first()
+    for mat in materials:
+        inv = _find_inventory_by_category(mat["category"], db)
         if inv:
-            inv.quantity = round(inv.quantity - qty, 2)
-            log = MaterialLog(order_id=order_id, inventory_id=inv.id, quantity=qty, action="deduct")
+            inv.quantity = round(inv.quantity - mat["quantity"], 2)
+            log = MaterialLog(order_id=order_id, inventory_id=inv.id, quantity=mat["quantity"], action="deduct")
             db.add(log)
 
 
@@ -121,6 +131,8 @@ def start_process(process_id: int, data: ProcessReport, db: Session = Depends(ge
         order.status = "in_progress"
 
     db.commit()
+    _check_and_create_risks(proc.order_id, db)
+
     return {"ok": True, "message": "工序已开工", "process_id": proc.id}
 
 
@@ -198,6 +210,8 @@ def rework_process(process_id: int, data: ProcessReport, db: Session = Depends(g
     db.add(alert)
     db.commit()
 
+    _check_and_create_risks(proc.order_id, db)
+
     return {"ok": True, "message": "工序已标记返工，后续工序已重置"}
 
 
@@ -205,7 +219,6 @@ PROCESS_TYPES = ["破篾", "染色", "编织", "质检"]
 
 
 def _check_and_create_risks(order_id: int, db: Session):
-    from routers.orders import PROCESS_HOURS
     order = db.query(Order).filter(Order.id == order_id).first()
     if not order:
         return
@@ -221,28 +234,96 @@ def _check_and_create_risks(order_id: int, db: Session):
     working_hours_left = days_left * 8
 
     remaining = 0
+    completed = 0
     for p in processes:
-        if p.status == "in_progress":
+        if p.status == "completed":
+            completed += 1
+        elif p.status == "in_progress":
             remaining += max(p.estimated_hours - p.actual_hours, 0)
-        elif p.status == "pending":
+        else:
             remaining += p.estimated_hours
 
-    if remaining > working_hours_left and days_left > 0:
-        alert = RiskAlert(
-            order_id=order_id,
-            alert_type="delay",
-            level="danger",
-            message=f"订单{order_id}进度落后：剩余{remaining:.1f}工时，仅剩{working_hours_left:.1f}工时可用",
-        )
-        db.add(alert)
+    total_rework = sum(p.rework_count for p in processes)
+    progress = completed / len(processes) if processes else 0
 
-    if days_left <= 2 and any(p.status != "completed" for p in processes):
-        alert = RiskAlert(
-            order_id=order_id,
-            alert_type="deadline",
-            level="danger" if days_left <= 1 else "warning",
-            message=f"订单{order_id}交期临近（{days_left:.1f}天），尚有工序未完成",
+    is_behind = remaining > working_hours_left and days_left > 0
+    is_deadline_close = days_left <= 3 and completed < len(processes)
+    is_urgent = order.priority == "urgent"
+
+    if is_behind:
+        existing = (
+            db.query(RiskAlert)
+            .filter(RiskAlert.order_id == order_id, RiskAlert.alert_type == "delay", RiskAlert.is_resolved == False)
+            .first()
         )
-        db.add(alert)
+        if not existing:
+            alert = RiskAlert(
+                order_id=order_id,
+                alert_type="delay",
+                level="danger",
+                message=f"订单{order_id}({order.customer})进度落后：剩余{remaining:.1f}h，仅剩{working_hours_left:.1f}h可用",
+            )
+            db.add(alert)
+
+    if is_deadline_close:
+        existing = (
+            db.query(RiskAlert)
+            .filter(RiskAlert.order_id == order_id, RiskAlert.alert_type == "deadline", RiskAlert.is_resolved == False)
+            .first()
+        )
+        if not existing:
+            alert = RiskAlert(
+                order_id=order_id,
+                alert_type="deadline",
+                level="danger" if days_left <= 1 else "warning",
+                message=f"订单{order_id}({order.customer})交期临近（{days_left:.1f}天），尚有工序未完成",
+            )
+            db.add(alert)
+
+    if is_urgent and (is_behind or is_deadline_close):
+        existing = (
+            db.query(RiskAlert)
+            .filter(RiskAlert.order_id == order_id, RiskAlert.alert_type == "urgent", RiskAlert.is_resolved == False)
+            .first()
+        )
+        if not existing:
+            reason = "进度落后" if is_behind else "交期临近"
+            alert = RiskAlert(
+                order_id=order_id,
+                alert_type="urgent",
+                level="danger",
+                message=f"加急提醒：订单{order_id}({order.customer})为{order.priority}优先级，{reason}，需立即处理",
+            )
+            db.add(alert)
+
+    if total_rework >= 2:
+        existing = (
+            db.query(RiskAlert)
+            .filter(RiskAlert.order_id == order_id, RiskAlert.alert_type == "rework_risk", RiskAlert.is_resolved == False)
+            .first()
+        )
+        if not existing:
+            alert = RiskAlert(
+                order_id=order_id,
+                alert_type="rework_risk",
+                level="warning" if total_rework < 3 else "danger",
+                message=f"订单{order_id}({order.customer})累计返工{total_rework}次，严重影响交期",
+            )
+            db.add(alert)
+
+    for inv in db.query(Inventory).filter(Inventory.quantity <= Inventory.min_quantity).all():
+        existing = (
+            db.query(RiskAlert)
+            .filter(RiskAlert.alert_type == "stock", RiskAlert.message.contains(inv.name), RiskAlert.is_resolved == False)
+            .first()
+        )
+        if not existing:
+            alert = RiskAlert(
+                order_id=0,
+                alert_type="stock",
+                level="warning",
+                message=f"物料【{inv.name}】库存不足：当前{inv.quantity}{inv.unit}，最低{inv.min_quantity}{inv.unit}",
+            )
+            db.add(alert)
 
     db.commit()
